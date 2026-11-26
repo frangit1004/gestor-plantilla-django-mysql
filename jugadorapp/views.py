@@ -1,35 +1,134 @@
-from django.contrib.auth import authenticate, login as auth_login, logout as auth_logout
-from django.contrib.auth.decorators import login_required
+from functools import wraps
+
+from django.contrib.auth import login as auth_login, logout as auth_logout
 from django.contrib.auth.forms import AuthenticationForm
 from django.shortcuts import get_object_or_404, render, redirect
 from django.urls import reverse
 
 from rest_framework import status
-from rest_framework.authentication import TokenAuthentication
-from rest_framework.authtoken.models import Token
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.authentication import BaseAuthentication, SessionAuthentication
+from rest_framework.exceptions import AuthenticationFailed
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 
 from .models import Jugador
 from .forms import JugadorAPIForm, JugadorForm
 
 
 # =========================================================
-# AUTENTICACIÓN WEB + TOKEN EN MYSQL
+# DECORADOR @wraps: PROTECCIÓN Y RENOVACIÓN AUTOMÁTICA JWT
+# =========================================================
+
+def sesion_web_requerida(vista):
+    """
+    Comprueba que exista una sesión web con JWT válido.
+    Renueva el Access Token automáticamente usando el Refresh Token si expiró.
+    """
+    @wraps(vista)
+    def funcion(request, *args, **kwargs):
+        access = request.session.get('access')
+        refresh = request.session.get('refresh')
+
+        if not access or not refresh:
+            request.session.flush()
+            return redirect('login')
+
+        try:
+            AccessToken(access)
+        except TokenError:
+            try:
+                serializer = TokenRefreshSerializer(data={'refresh': refresh})
+                serializer.is_valid(raise_exception=True)
+                nuevos_tokens = serializer.validated_data
+
+                request.session['access'] = nuevos_tokens['access']
+                if 'refresh' in nuevos_tokens:
+                    request.session['refresh'] = nuevos_tokens['refresh']
+            except Exception:
+                request.session.flush()
+                return redirect('login')
+
+        return vista(request, *args, **kwargs)
+
+    return funcion
+
+
+# =========================================================
+# AUTENTICACIÓN JWT DESDE LA SESIÓN WEB (PARA LA API)
+# =========================================================
+
+class SessionJWTAuthentication(BaseAuthentication):
+    def authenticate(self, request):
+        access = request.session.get('access')
+        refresh = request.session.get('refresh')
+
+        if not access and not refresh:
+            return None
+
+        if not access or not refresh:
+            request.session.flush()
+            raise AuthenticationFailed('Sesión expirada. Inicia sesión nuevamente.')
+
+        SessionAuthentication().enforce_csrf(request)
+        jwt_auth = JWTAuthentication()
+
+        try:
+            validated_token = jwt_auth.get_validated_token(access)
+        except TokenError:
+            try:
+                serializer = TokenRefreshSerializer(data={'refresh': refresh})
+                serializer.is_valid(raise_exception=True)
+                nuevos_tokens = serializer.validated_data
+
+                request.session['access'] = nuevos_tokens['access']
+                if 'refresh' in nuevos_tokens:
+                    request.session['refresh'] = nuevos_tokens['refresh']
+
+                validated_token = jwt_auth.get_validated_token(request.session['access'])
+            except Exception:
+                request.session.flush()
+                raise AuthenticationFailed('Tu sesión ha expirado. Inicia sesión nuevamente.')
+
+        try:
+            usuario = jwt_auth.get_user(validated_token)
+            if not usuario.is_active:
+                request.session.flush()
+                raise AuthenticationFailed('Usuario desactivado.')
+        except AuthenticationFailed:
+            request.session.flush()
+            raise
+
+        return (usuario, validated_token)
+
+
+# =========================================================
+# LOGIN Y LOGOUT WEB CON JWT + BLACKLIST
 # =========================================================
 
 def login_web(request):
-    if request.user.is_authenticated:
+    if request.session.get('access') and request.session.get('refresh'):
         return redirect('lista_jugadores')
 
     if request.method == 'POST':
         form = AuthenticationForm(request, data=request.POST)
         if form.is_valid():
             usuario = form.get_user()
+            refresh = RefreshToken.for_user(usuario)
+
+            request.session.flush()
             auth_login(request, usuario)
-            # Genera o recupera el Token en MySQL al iniciar sesión en la web
-            Token.objects.get_or_create(user=usuario)
+
+            request.session['access'] = str(refresh.access_token)
+            request.session['refresh'] = str(refresh)
+            request.session['usuario'] = usuario.username
+            request.session.set_expiry(1800)
+
             next_url = request.POST.get('next') or 'lista_jugadores'
             return redirect(next_url)
     else:
@@ -38,36 +137,35 @@ def login_web(request):
     return render(request, 'jugadorapp/login.html', {'form': form})
 
 
-@login_required
 def logout_web(request):
     if request.method == 'POST':
-        # Elimina el token del usuario en MySQL al cerrar sesión
-        Token.objects.filter(user=request.user).delete()
+        refresh = request.session.get('refresh')
+        if refresh:
+            try:
+                token = RefreshToken(refresh)
+                token.blacklist()
+            except TokenError:
+                pass
         auth_logout(request)
+        request.session.flush()
     return redirect('login')
 
 
 # =========================================================
-# VISTAS INTERFAZ WEB (CRUD DE FRANCISCO Y MATÍAS)
+# VISTAS INTERFAZ WEB PROTEGIDAS CON @sesion_web_requerida
 # =========================================================
-
-# --- PARTE DE FRANCISCO (C y R del CRUD) ---
 
 def inicio(request):
     return render(request, 'jugadorapp/inicio.html')
 
 
-@login_required
+@sesion_web_requerida
 def lista_jugadores(request):
     jugadores = Jugador.objects.all().order_by('id')
-    token_obj, _ = Token.objects.get_or_create(user=request.user)
-    return render(request, 'jugadorapp/lista_jugadores.html', {
-        'jugadores': jugadores,
-        'user_token': token_obj.key
-    })
+    return render(request, 'jugadorapp/lista_jugadores.html', {'jugadores': jugadores})
 
 
-@login_required
+@sesion_web_requerida
 def crear_jugador(request):
     if request.method == 'POST':
         form = JugadorForm(request.POST)
@@ -79,9 +177,7 @@ def crear_jugador(request):
     return render(request, 'jugadorapp/crear_jugador.html', {'form': form})
 
 
-# --- PARTE DE MATÍAS (U y D del CRUD) ---
-
-@login_required
+@sesion_web_requerida
 def editar_jugador(request, jugador_id):
     jugador = get_object_or_404(Jugador, id=jugador_id)
     if request.method == 'POST':
@@ -94,7 +190,7 @@ def editar_jugador(request, jugador_id):
     return render(request, 'jugadorapp/editar_jugador.html', {'form': form, 'jugador': jugador})
 
 
-@login_required
+@sesion_web_requerida
 def eliminar_jugador(request, jugador_id):
     jugador = get_object_or_404(Jugador, id=jugador_id)
     if request.method == 'POST':
@@ -104,7 +200,7 @@ def eliminar_jugador(request, jugador_id):
 
 
 # =========================================================
-# ENDPOINTS API REST Y TOKEN (DRF)
+# ENDPOINTS API REST PROTEGIDOS CON JWT (BEARER Y SESIÓN)
 # =========================================================
 
 def jugador_a_json(jugador):
@@ -117,57 +213,14 @@ def jugador_a_json(jugador):
     }
 
 
-class LoginAPIView(APIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request):
-        username = request.data.get('username')
-        password = request.data.get('password')
-
-        if not username or not password:
-            return Response(
-                {'error': 'Debes ingresar usuario y contraseña.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        usuario = authenticate(username=username, password=password)
-
-        if usuario is not None:
-            token, _ = Token.objects.get_or_create(user=usuario)
-            return Response({
-                'mensaje': 'Autenticación correcta',
-                'usuario': usuario.username,
-                'token': token.key
-            }, status=status.HTTP_200_OK)
-
-        return Response(
-            {'error': 'Usuario o contraseña incorrectos.'},
-            status=status.HTTP_401_UNAUTHORIZED
-        )
-
-
-class TokenLogoutAPIView(APIView):
-    authentication_classes = [TokenAuthentication]
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request):
-        request.auth.delete()
-        return Response(
-            {'mensaje': 'Sesión cerrada y token eliminado correctamente.'},
-            status=status.HTTP_200_OK
-        )
-
-
 class JugadoresAPIView(APIView):
-    authentication_classes = [TokenAuthentication]
+    authentication_classes = [JWTAuthentication, SessionJWTAuthentication]
     permission_classes = [IsAuthenticated]
 
-    # GET: Listar todos los jugadores
     def get(self, request):
         jugadores = Jugador.objects.order_by('id')
         return Response([jugador_a_json(j) for j in jugadores], status=status.HTTP_200_OK)
 
-    # POST: Crear un nuevo jugador
     def post(self, request):
         datos = request.data
         if not isinstance(datos, dict):
@@ -194,7 +247,7 @@ class JugadoresAPIView(APIView):
 
 
 class JugadorDetalleAPIView(APIView):
-    authentication_classes = [TokenAuthentication]
+    authentication_classes = [JWTAuthentication, SessionJWTAuthentication]
     permission_classes = [IsAuthenticated]
 
     def obtener_jugador(self, jugador_id):
@@ -203,7 +256,6 @@ class JugadorDetalleAPIView(APIView):
         except Jugador.DoesNotExist:
             return None
 
-    # GET: Consultar un jugador por ID
     def get(self, request, jugador_id):
         jugador = self.obtener_jugador(jugador_id)
         if jugador is None:
@@ -213,7 +265,6 @@ class JugadorDetalleAPIView(APIView):
             )
         return Response(jugador_a_json(jugador), status=status.HTTP_200_OK)
 
-    # PUT: Actualizar todos los datos de un jugador por ID
     def put(self, request, jugador_id):
         jugador = self.obtener_jugador(jugador_id)
         if jugador is None:
@@ -241,35 +292,6 @@ class JugadorDetalleAPIView(APIView):
         respuesta['mensaje'] = 'Jugador actualizado correctamente'
         return Response(respuesta, status=status.HTTP_200_OK)
 
-    # PATCH: Actualizar parcialmente campos de un jugador por ID
-    def patch(self, request, jugador_id):
-        jugador = self.obtener_jugador(jugador_id)
-        if jugador is None:
-            return Response(
-                {'error': f'El jugador con ID {jugador_id} no existe.'},
-                status=status.HTTP_404_NOT_FOUND
-            )
-
-        datos_actualizados = {
-            'nombre': request.data.get('nombre', jugador.nombre),
-            'apellido': request.data.get('apellido', jugador.apellido),
-            'edad': request.data.get('edad', jugador.edad),
-            'posicion': request.data.get('posicion', jugador.posicion),
-        }
-
-        form = JugadorAPIForm(datos_actualizados, instance=jugador)
-        if not form.is_valid():
-            return Response(
-                {'error': 'Datos inválidos', 'detalles': form.errors},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        jugador = form.save()
-        respuesta = jugador_a_json(jugador)
-        respuesta['mensaje'] = 'Jugador actualizado parcialmente'
-        return Response(respuesta, status=status.HTTP_200_OK)
-
-    # DELETE: Eliminar un jugador por ID
     def delete(self, request, jugador_id):
         jugador = self.obtener_jugador(jugador_id)
         if jugador is None:
@@ -283,3 +305,29 @@ class JugadorDetalleAPIView(APIView):
             {'mensaje': f'Jugador con ID {jugador_id} eliminado correctamente.'},
             status=status.HTTP_200_OK
         )
+
+
+class TokenLogoutAPIView(APIView):
+    authentication_classes = [JWTAuthentication, SessionJWTAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        refresh_token = request.data.get('refresh') or request.session.get('refresh')
+        if not refresh_token:
+            return Response(
+                {'error': 'Debes enviar el refresh token para cerrar sesión.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        try:
+            token = RefreshToken(refresh_token)
+            token.blacklist()
+            return Response(
+                {'mensaje': 'Sesión cerrada y Refresh Token revocado correctamente.'},
+                status=status.HTTP_200_OK
+            )
+        except TokenError:
+            return Response(
+                {'error': 'El Refresh Token es inválido o ya fue revocado.'},
+                status=status.HTTP_400_BAD_REQUEST
+            )

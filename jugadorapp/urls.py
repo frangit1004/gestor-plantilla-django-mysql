@@ -1,18 +1,21 @@
 from django.urls import path
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 from . import views
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 urlpatterns = [
-    # ENDPOINTS API REST AUTENTICACIÓN TOKEN (compatibles con ambas rutas)
-    path('api/login/', views.LoginAPIView.as_view(), name='api_login'),
-    path('api/token/', views.LoginAPIView.as_view(), name='api_token'),
-    path('api/logout/', views.TokenLogoutAPIView.as_view(), name='api_logout'),
-    path('api/token/logout/', views.TokenLogoutAPIView.as_view(), name='api_token_logout'),
+    path('api/schema/', SpectacularAPIView.as_view(), name='schema'),
+path('api/docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
+    # ENDPOINTS JWT (OBTENER, RENOVAR Y REVOCAR)
+    path('api/token/', TokenObtainPairView.as_view(), name='token_obtain_pair'),
+    path('api/token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
+    path('api/token/logout/', views.TokenLogoutAPIView.as_view(), name='api_logout'),
 
-    # ENDPOINTS API REST JUGADORES (GET, POST, PUT, PATCH, DELETE)
+    # ENDPOINTS API REST JUGADORES
     path('api/jugadores/', views.JugadoresAPIView.as_view(), name='api_jugadores'),
     path('api/jugadores/<int:jugador_id>/', views.JugadorDetalleAPIView.as_view(), name='api_jugador_detalle'),
 
-    # RUTAS AUTENTICACIÓN WEB (Generan y eliminan el Token sincronizado)
+    # AUTENTICACIÓN WEB (CON JWT EN SESIÓN)
     path('login/', views.login_web, name='login'),
     path('logout/', views.logout_web, name='logout'),
 
